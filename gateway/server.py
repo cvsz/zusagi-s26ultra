@@ -58,6 +58,9 @@ def positive_setting(name, default, maximum):
     if value < 1 or value > maximum:
         raise ValueError(name + " must be between 1 and " + str(maximum))
     return value
+MAX_WORKFORCE_UPSTREAM = 131072
+MAX_WORKFORCE_ITEMS = 50
+WORKFORCE_TIMEOUT_SECONDS = 8
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -68,6 +71,71 @@ class NoRedirect(HTTPRedirectHandler):
 def open_upstream(request, timeout=30):
     opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), NoRedirect())
     return opener.open(request, timeout=timeout)
+
+
+def workforce_config():
+    """Return an optional, server-side read-only zWorkforce connection."""
+    base = os.environ.get("ZEAZ_WORKFORCE_BASE_URL", "").strip().rstrip("/")
+    token = os.environ.get("ZEAZ_WORKFORCE_API_TOKEN", "").strip()
+    if not base and not token:
+        return None
+    if not base or len(token) < 24:
+        raise ValueError("zWorkforce requires a base URL and a scoped API token")
+    try:
+        parsed = urlsplit(base)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid zWorkforce base URL") from exc
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+            or parsed.query or parsed.fragment or port not in (None, 443)
+            or parsed.hostname.lower() in ("localhost", "127.0.0.1", "::1")):
+        raise ValueError("zWorkforce base URL must be an HTTPS origin/path without credentials, query or fragment")
+    return base, token
+
+
+def _workforce_get(settings, path):
+    base, token = settings
+    request = Request(
+        base + path,
+        headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
+        method="GET",
+    )
+    opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), NoRedirect())
+    with opener.open(request, timeout=WORKFORCE_TIMEOUT_SECONDS) as response:
+        raw = response.read(MAX_WORKFORCE_UPSTREAM + 1)
+    if len(raw) > MAX_WORKFORCE_UPSTREAM:
+        raise ValueError("zWorkforce response too large")
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("Invalid zWorkforce response")
+    return value
+
+
+def workforce_snapshot(settings):
+    """Fetch only tenant-scoped, read-only summaries and discard sensitive fields."""
+    overview = _workforce_get(settings, "/api/v1/overview")
+    agents = _workforce_get(settings, "/api/v1/agents").get("items", [])
+    tasks = _workforce_get(settings, "/api/v1/tasks?limit=20&offset=0").get("items", [])
+    if not isinstance(agents, list) or not isinstance(tasks, list):
+        raise ValueError("Invalid zWorkforce collection")
+
+    overview_fields = (
+        "active_tasks", "queued_tasks", "dead_letter_tasks", "tasks_24h",
+        "success_rate", "outcome_pass_rate", "credits_24h",
+    )
+    agent_fields = ("id", "name", "department", "default_tier", "enabled")
+    task_fields = ("status", "agent_id", "tier", "created_at", "updated_at", "outcome_status", "cost_credits")
+    return {
+        "overview": {key: overview[key] for key in overview_fields if key in overview},
+        "agents": [
+            {key: item[key] for key in agent_fields if key in item}
+            for item in agents[:MAX_WORKFORCE_ITEMS] if isinstance(item, dict)
+        ],
+        "tasks": [
+            {key: item[key] for key in task_fields if key in item}
+            for item in tasks[:20] if isinstance(item, dict)
+        ],
+    }
 
 
 SYSTEM_PROMPT = (
@@ -194,6 +262,7 @@ class Handler(BaseHTTPRequestHandler):
     settings = None
     rate_limiter = WindowRateLimiter(DEFAULT_REQUESTS_PER_MINUTE)
     upstream_slots = BoundedSemaphore(DEFAULT_MAX_CONCURRENT_UPSTREAMS)
+    workforce_settings = None
 
     def respond(self, status, data):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -211,6 +280,19 @@ class Handler(BaseHTTPRequestHandler):
             if self.settings is None:
                 return self.respond(503, {"status": "not_ready"})
             return self.respond(200, {"status": "ready"})
+        if self.path == "/v1/workforce/snapshot":
+            if self.settings is None:
+                return self.respond(503, {"error": "not_ready"})
+            auth = self.headers.get("Authorization", "")
+            expected = "Bearer " + self.settings[0]
+            if not hmac.compare_digest(auth.encode("utf-8"), expected.encode("utf-8")):
+                return self.respond(401, {"error": "unauthorized"})
+            if self.workforce_settings is None:
+                return self.respond(503, {"error": "workforce_not_configured"})
+            try:
+                return self.respond(200, workforce_snapshot(self.workforce_settings))
+            except Exception:
+                return self.respond(502, {"error": "workforce_unavailable"})
         return self.respond(404, {"error": "not_found"})
 
     def do_POST(self):
@@ -326,6 +408,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     settings = config()
     Handler.settings = settings
+    Handler.workforce_settings = workforce_config()
     host = os.environ.get("ZEAZ_GATEWAY_BIND", "127.0.0.1")
     port = int(os.environ.get("ZEAZ_GATEWAY_PORT", "8765"))
     if host not in ("127.0.0.1", "::1"):

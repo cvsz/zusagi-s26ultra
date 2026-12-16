@@ -2,8 +2,17 @@ import io
 import json
 import unittest
 from unittest.mock import patch
-from gateway.server import (Handler, config, MAX_BODY, MAX_UPSTREAM, NoRedirect,
-                            WindowRateLimiter, positive_setting)
+from gateway.server import (
+    Handler,
+    config,
+    MAX_BODY,
+    MAX_UPSTREAM,
+    NoRedirect,
+    WindowRateLimiter,
+    positive_setting,
+    workforce_config,
+    workforce_snapshot,
+)
 
 
 class GatewayTests(unittest.TestCase):
@@ -204,6 +213,52 @@ class GatewayTests(unittest.TestCase):
                                        "X-ZEAZ-Stream-Version": "1"})
         self.assertEqual(result["status"], 502)
         self.assertEqual(result["error"], "upstream_unavailable")
+
+    def test_workforce_config_is_optional_but_requires_scoped_credential(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(workforce_config())
+        with patch.dict("os.environ", {
+            "ZEAZ_WORKFORCE_BASE_URL": "https://workforce.example.com",
+            "ZEAZ_WORKFORCE_API_TOKEN": "short",
+        }, clear=True):
+            with self.assertRaises(ValueError):
+                workforce_config()
+
+    def test_workforce_snapshot_projects_only_safe_summary_fields(self):
+        responses = {
+            "/api/v1/overview": {"active_tasks": 2, "tasks_24h": 8, "provider_mix": [{"provider_name": "private"}]},
+            "/api/v1/agents": {"items": [{"id": "researcher", "name": "Researcher", "system_prompt": "private prompt", "allowed_tools": ["shell_exec"]}]},
+            "/api/v1/tasks?limit=20&offset=0": {"items": [{"status": "queued", "agent_id": "researcher", "prompt": "private task", "result": "private result"}]},
+        }
+        with patch("gateway.server._workforce_get", side_effect=lambda _, path: responses[path]):
+            summary = workforce_snapshot(("https://workforce.example.com", "x" * 32))
+        serialized = json.dumps(summary)
+        self.assertEqual(summary["overview"], {"active_tasks": 2, "tasks_24h": 8})
+        self.assertNotIn("private", serialized)
+        self.assertNotIn("shell_exec", serialized)
+        self.assertNotIn("prompt", serialized)
+        self.assertNotIn("result", serialized)
+
+    def test_workforce_route_requires_device_auth_and_configuration(self):
+        class FakeHandler(Handler):
+            def __init__(self, authorization, configured):
+                self.path = "/v1/workforce/snapshot"
+                self.headers = {"Authorization": authorization}
+                self.settings = ("x" * 24, "placeholder", "model", "https://example.com/v1")
+                self.workforce_settings = configured
+                self.status = None
+                self.data = None
+
+            def respond(self, status, data):
+                self.status, self.data = status, data
+
+        unauthorized = FakeHandler("", ("https://workforce.example.com", "y" * 32))
+        unauthorized.do_GET()
+        self.assertEqual(unauthorized.status, 401)
+
+        unconfigured = FakeHandler("Bearer " + "x" * 24, None)
+        unconfigured.do_GET()
+        self.assertEqual(unconfigured.status, 503)
 
     def request(self, path, body, authorization, extra_headers=None, rate_limiter=None, upstream_slots=None):
         class FakeHandler(Handler):

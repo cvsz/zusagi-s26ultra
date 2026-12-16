@@ -41,7 +41,7 @@ public final class MainActivity extends Activity {
     private EditText endpoint, token, input;
     private TextView status, output;
     private TextView speechStatus;
-    private Button send, speak, intelligence;
+    private Button send, speak, intelligence, workforce;
     private Button openRenderer;
     private TextToSpeech tts;
     private SpeechAudioFocusController speechFocus;
@@ -389,6 +389,11 @@ public final class MainActivity extends Activity {
         root.addView(intelligence, new LinearLayout.LayoutParams(-1, dp(52)));
         intelligence.setOnClickListener(v -> analyzeToken());
 
+        addSpace(root, 12);
+        workforce = action("View zWorkforce status (read-only)", PANEL);
+        root.addView(workforce, new LinearLayout.LayoutParams(-1, dp(52)));
+        workforce.setOnClickListener(v -> loadWorkforceSummary());
+
         addSpace(root, 24);
         root.addView(text("AI RESPONSE", 12, SUBTLE, true));
         addSpace(root, 10);
@@ -478,6 +483,41 @@ public final class MainActivity extends Activity {
             intelligence.setEnabled(!value);
             intelligence.setAlpha(value ? 0.6f : 1f);
         }
+        if (workforce != null) {
+            workforce.setEnabled(!value);
+            workforce.setAlpha(value ? 0.6f : 1f);
+        }
+    }
+
+    private void loadWorkforceSummary() {
+        if (busy) return;
+        String base = endpoint.getText().toString().trim();
+        String credential = token.getText().toString().trim();
+        if (credential.isEmpty()) {
+            status.setText("●  Device token required");
+            return;
+        }
+        setBusy(true);
+        status.setText("●  Loading read-only zWorkforce status...");
+        output.setText("Fetching tenant-scoped agent and task summaries…");
+        new Thread(() -> {
+            String summary;
+            boolean success = false;
+            try {
+                summary = WorkforceClient.fetchSummary(base, credential);
+                success = true;
+            } catch (Exception ex) {
+                summary = "zWorkforce status unavailable (" + ex.getMessage() + ").";
+            }
+            final String response = summary;
+            final boolean ok = success;
+            runOnUiThread(() -> {
+                if (destroyed || isFinishing()) return;
+                output.setText(response);
+                status.setText(ok ? "●  Read-only zWorkforce status received" : "●  zWorkforce status unavailable");
+                setBusy(false);
+            });
+        }).start();
     }
 
     private void sendRendererState(String state) {
